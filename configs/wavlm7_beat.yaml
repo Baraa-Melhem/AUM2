@@ -1,0 +1,9 @@
+# Seven-class WavLM-Large head on CREMA-D, RAVDESS, TESS, SAVEE + BEAT windows (branch beat-7class).
+# Same head recipe as wavlm.yaml; surprise is added as the seventh class. Run through
+# train_beat7.py (src/aum2/training/combined.py), which reuses the six-class feature cache,
+# keeps runs/wavlm's speaker split for the four AUM2 corpora and BEAT's shared split.json.
+base: wavlm.yaml
+name: wavlm7_beat
+
+data:
+  classes: [angry, disgust, fear, happy, neutral, sad, surprise]

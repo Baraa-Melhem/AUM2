@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from aum2 import EMOTIONS
+from aum2 import ALL_EMOTIONS, EMOTIONS
 
 CORPORA: tuple[str, ...] = ("cremad", "ravdess", "tess", "savee")
 MODEL_FAMILIES = frozenset({"crnn", "ssl_head", "handcrafted", "legacy_cascade"})
@@ -302,8 +302,8 @@ def validate(cfg: ExperimentConfig) -> ExperimentConfig:
         raise ConfigError(f"model.name must be one of {sorted(MODEL_FAMILIES)}")
     if unknown := set(data.corpora) - set(CORPORA):
         raise ConfigError(f"data.corpora contains unknown corpora {sorted(unknown)}")
-    if unknown := set(data.classes) - set(EMOTIONS):
-        raise ConfigError(f"data.classes must be a subset of {EMOTIONS}, got {sorted(unknown)}")
+    if unknown := set(data.classes) - set(ALL_EMOTIONS):
+        raise ConfigError(f"data.classes must be a subset of {ALL_EMOTIONS}, got {sorted(unknown)}")
     if len(set(data.classes)) < 2 or len(set(data.classes)) != len(data.classes):
         raise ConfigError("data.classes needs at least two distinct emotions")
     if not 0 < data.min_seconds < data.max_seconds:
