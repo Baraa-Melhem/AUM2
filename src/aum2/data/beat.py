@@ -14,6 +14,11 @@ overlap here (training rows from one take are already strongly correlated).
   each speaker's neutral takes are used (a seeded choice).
 * Speakers come from a fixed, shared split file (``split.json``: test speakers, five dev
   folds) so every model trained on BEAT holds out the same people.
+* **Scripts are held out too.** Take index *N* is the same text, with one fixed emotion, for
+  every speaker, so a speaker split alone lets a model recognise the *words* of an emotion's
+  script. ``held_out_scripts`` (the last two scripts of every emotion, read only by the ten
+  full-set speakers) are flagged ``held_out_script`` and never trained on; scores on them are
+  the content-free estimate.
 """
 
 from __future__ import annotations
@@ -56,6 +61,7 @@ class BeatSplit:
 
     fold_of: dict[int, int]
     neutral_only: frozenset[int]
+    held_out_scripts: frozenset[int] = frozenset()
 
     @classmethod
     def load(cls, path: str | Path) -> BeatSplit:
@@ -66,11 +72,12 @@ class BeatSplit:
                 if int(s) in fold_of:
                     raise ValueError(f"speaker {s} appears twice in {path}")
                 fold_of[int(s)] = k
-        return cls(fold_of, frozenset({25, 27}))
+        return cls(fold_of, frozenset({25, 27}), frozenset(int(n) for n in spec.get("held_out_scripts", ())))
 
 
 def select_takes(beat_dir: Path, split: BeatSplit, neutral_per_speaker: int, seed: int) -> pd.DataFrame:
-    """Read-speech takes with a usable label and audio, neutral takes subsampled per speaker."""
+    """Read-speech takes with a usable label and audio: every held-out-script take (for
+    scoring) plus the trainable ones, neutral subsampled per speaker among trainable takes."""
     rows = []
     for label_file in sorted((beat_dir / "labels").glob("*.csv")):
         sid, _, kind, *_ = label_file.stem.split("_")
@@ -80,14 +87,17 @@ def select_takes(beat_dir: Path, split: BeatSplit, neutral_per_speaker: int, see
             continue
         if int(sid) not in split.fold_of:
             raise ValueError(f"speaker {sid} is not in the split file")
-        rows.append({"take": label_file.stem, "sid": int(sid), "emotion": BEAT_TO_CLASS[emotion]})
-    takes = pd.DataFrame(rows, columns=["take", "sid", "emotion"])
+        script = int(label_file.stem.split("_")[3])
+        rows.append({"take": label_file.stem, "sid": int(sid), "emotion": BEAT_TO_CLASS[emotion],
+                     "held_out": script in split.held_out_scripts})
+    takes = pd.DataFrame(rows, columns=["take", "sid", "emotion", "held_out"])
     rng = np.random.default_rng(seed)
     keep = []
     for sid, group in takes.groupby("sid", sort=True):
-        neutral = sorted(group.loc[group["emotion"] == "neutral", "take"])
+        neutral = sorted(group.loc[(group["emotion"] == "neutral") & ~group["held_out"], "take"])
         chosen = set(rng.permutation(neutral)[:neutral_per_speaker].tolist()) if neutral else set()
-        keep.extend(t for t, e in zip(group["take"], group["emotion"], strict=True) if e != "neutral" or t in chosen)
+        keep.extend(t for t, e, h in zip(group["take"], group["emotion"], group["held_out"], strict=True)
+                    if h or e != "neutral" or t in chosen)
     return takes[takes["take"].isin(keep)].sort_values(["sid", "take"]).reset_index(drop=True)
 
 
@@ -132,6 +142,7 @@ class BeatCorpus:
     offsets: np.ndarray
     sample_rate: int
     key: str
+    cache_dir: str = ""      # where its feature cache goes ("" = the config's cache_dir)
 
     def __len__(self) -> int:
         return len(self.manifest)
@@ -147,17 +158,22 @@ def load_beat(
     neutral_per_speaker: int = 6,
     seed: int = 0,
     n_jobs: int = 4,
+    speakers: frozenset[int] | None = None,
+    cache_dir: str | Path | None = None,
 ) -> BeatCorpus:
     """Build (or reuse) the conditioned window cache; manifest columns match AUM2's plus
     ``take``, ``window``, ``start_s`` and ``fold`` (from the split file)."""
     beat_dir = Path(beat_dir)
     split = BeatSplit.load(split_path)
     takes = select_takes(beat_dir, split, neutral_per_speaker, seed)
+    if speakers is not None:                                   # dry runs only
+        takes = takes[takes["sid"].isin(speakers)].reset_index(drop=True)
     params = {k: v for k, v in to_dict(cfg).items() if k not in {"raw_dir", "cache_dir", "corpora", "classes"}}
     payload = json.dumps({"params": params, "format": _CACHE_FORMAT, "window": WINDOW_S, "silence": SILENCE_DB,
-                          "split": {str(k): v for k, v in sorted(split.fold_of.items())}}, sort_keys=True)
+                          "split": {str(k): v for k, v in sorted(split.fold_of.items())},
+                          "held_out_scripts": sorted(split.held_out_scripts)}, sort_keys=True)
     key = hashlib.sha256((payload + "\n".join(takes["take"])).encode()).hexdigest()[:16]
-    cache = Path(cfg.cache_dir) / f"beat_windows_{key}"
+    cache = Path(cache_dir or cfg.cache_dir) / f"beat_windows_{key}"
     if not (cache / "manifest.csv").exists():
         logger.info("Cutting %d BEAT takes into 3 s windows -> %s (one-off) ...", len(takes), cache)
         results = Parallel(n_jobs=n_jobs, batch_size=4)(
@@ -179,6 +195,7 @@ def load_beat(
                     "window": w,
                     "start_s": start / cfg.sample_rate,
                     "fold": split.fold_of[take.sid],
+                    "held_out_script": bool(take.held_out),
                     "num_samples": len(wave),
                     "duration": len(wave) / cfg.sample_rate,
                     "audio_sha1": hashlib.sha1(wave.tobytes()).hexdigest(),
@@ -194,4 +211,4 @@ def load_beat(
     offsets = np.load(cache / "offsets.npy")
     logger.info("BEAT: %d windows from %d takes, %d speakers (cache %s)", len(table), table["take"].nunique(),
                 table["speaker"].nunique(), cache)
-    return BeatCorpus(table, samples, offsets, cfg.sample_rate, key)
+    return BeatCorpus(table, samples, offsets, cfg.sample_rate, key, str(cache_dir or ""))

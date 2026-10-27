@@ -43,7 +43,7 @@ from aum2.logging_utils import get_logger, setup_logging
 from aum2.reproducibility import resolve_device, seed_everything
 
 logger = get_logger(__name__)
-COLUMNS = ("utt_id", "path", "corpus", "speaker", "gender", "emotion", "take", "fold", "part", "row")
+COLUMNS = ("utt_id", "path", "corpus", "speaker", "gender", "emotion", "take", "fold", "held_out_script", "part", "row")
 
 
 class StackedFeatures:
@@ -96,12 +96,14 @@ class Combined:
 def _features(cfg: ExperimentConfig, corpus: CorpusData | BeatCorpus, device: torch.device) -> tuple[np.ndarray, Path]:
     from aum2.features.ssl import SSLEncoder, cache_path, load_or_extract
 
-    path = cache_path(cfg.data.cache_dir, cfg.model.ssl.backbone, corpus.key)
+    folder = Path(getattr(corpus, "cache_dir", None) or cfg.data.cache_dir)
+    path = cache_path(folder, cfg.model.ssl.backbone, corpus.key)
     return load_or_extract(lambda: SSLEncoder(cfg.model.ssl.backbone, device), corpus.waveform, len(corpus), path), path
 
 
 def build(cfg: ExperimentConfig, base_run: Path, beat_dir: Path, split_path: Path, variant: Variant,
-          device: torch.device, n_jobs: int = 4) -> Combined:
+          device: torch.device, n_jobs: int = 4, beat_speakers: frozenset[int] | None = None,
+          beat_cache: str | None = None) -> Combined:
     classes = cfg.data.classes
     six = tuple(c for c in classes if c != "surprise")
     old = load_corpus(dataclasses.replace(cfg.data, classes=six), n_jobs)
@@ -109,7 +111,8 @@ def build(cfg: ExperimentConfig, base_run: Path, beat_dir: Path, split_path: Pat
         raise SystemExit("the six-class corpus cache differs from the base run's; refusing to mix splits")
     fold_by_speaker = pd.read_csv(base_run / "manifest.csv").groupby("speaker")["fold"].first().to_dict()
     surprise = load_corpus(dataclasses.replace(cfg.data, classes=("surprise",)), n_jobs)
-    beat = load_beat(beat_dir, split_path, cfg.data, variant.neutral_per_speaker, cfg.seed, n_jobs)
+    beat = load_beat(beat_dir, split_path, cfg.data, variant.neutral_per_speaker, cfg.seed, n_jobs,
+                     beat_speakers, beat_cache)
     if overlap := set(old.manifest["audio_sha1"]) & (set(surprise.manifest["audio_sha1"]) | set(beat.manifest["audio_sha1"])):
         raise SystemExit(f"{len(overlap)} new clips duplicate AUM2 clips")
     extracted = [_features(cfg, c, device) for c in (old, surprise, beat)]
@@ -122,6 +125,7 @@ def build(cfg: ExperimentConfig, base_run: Path, beat_dir: Path, split_path: Pat
             if t["fold"].isna().any():
                 raise SystemExit(f"speakers without a fold: {sorted(t.loc[t.fold.isna(), 'speaker'].unique())[:5]}")
         t["take"] = t["take"] if "take" in t else t["utt_id"]
+        t["held_out_script"] = t["held_out_script"].astype(bool) if "held_out_script" in t else False
         t["part"], t["row"] = p, np.arange(len(t))
         tables.append(t[list(COLUMNS)])
     manifest = pd.concat(tables, ignore_index=True)
@@ -134,7 +138,7 @@ def build(cfg: ExperimentConfig, base_run: Path, beat_dir: Path, split_path: Pat
 
 def training_rows(data: Combined, k: int, variant: Variant) -> np.ndarray:
     m = data.manifest
-    rows = (m["fold"] != TEST_FOLD) & (m["fold"] != k)
+    rows = (m["fold"] != TEST_FOLD) & (m["fold"] != k) & ~m["held_out_script"].astype(bool)
     is_beat = (m["corpus"] == "beat").to_numpy()
     if variant.beat_windows_per_take <= 0:
         return np.flatnonzero(rows & ~is_beat)
@@ -156,7 +160,9 @@ def run(cfg: ExperimentConfig, args: argparse.Namespace) -> Path:
     device = resolve_device(cfg.train.device)
     if device.type == "cuda":
         torch.cuda.set_per_process_memory_fraction(0.9)
-    data = build(cfg, Path(args.base_run), Path(args.beat_dir), Path(args.split), variant, device, args.jobs)
+    speakers = frozenset(int(x) for x in args.beat_speakers.split(",")) if args.beat_speakers else None
+    data = build(cfg, Path(args.base_run), Path(args.beat_dir), Path(args.split), variant, device, args.jobs,
+                 speakers, args.beat_cache)
     m = data.manifest
     m.to_csv(run_dir / "manifest.csv", index=False)
     logger.info("Rows by corpus/partition:\n%s",
@@ -248,13 +254,19 @@ def score_oof(run_dir: Path, which: str = "val") -> dict[str, float]:
     out["aum2_uar7"] = uar(y, a_probs.argmax(1), len(classes))
     y6, p6 = restrict6(y, a_probs, classes)
     out["aum2_uar6"] = uar(y6, p6.argmax(1), 6)
-    b = is_beat & scorable
-    if b.any():
+    held = m["held_out_script"].astype(bool).to_numpy()[idx]
+    for tag, sel in (("", ~held), ("_unseen_scripts", held)):
+        b = is_beat & scorable & sel
+        if not b.any():
+            continue
         yt, pt, _ = take_level(m, idx[b], probs[b])
-        out["beat_take_uar7"] = uar(yt, pt.argmax(1), len(classes))
+        out[f"beat_take_uar7{tag}"] = uar(yt, pt.argmax(1), len(classes))
         y6, p6 = restrict6(yt, pt, classes)
-        out["beat_take_uar6"] = uar(y6, p6.argmax(1), 6)
-        out["beat_window_uar7"] = uar(m["label"].to_numpy()[idx[b]], probs[b].argmax(1), len(classes))
+        out[f"beat_take_uar6{tag}"] = uar(y6, p6.argmax(1), 6)
+        out[f"beat_takes{tag}"] = int(len(yt))
+        if not tag:
+            out["beat_window_uar7"] = uar(m["label"].to_numpy()[idx[b]], probs[b].argmax(1), len(classes))
+    if "beat_take_uar7" in out:     # selection: seen-script dev takes only (held-out scripts stay unused)
         out["selection"] = (out["aum2_uar7"] + out["beat_take_uar7"]) / 2
     return out
 
@@ -270,6 +282,8 @@ def main() -> int:
     ap.add_argument("--neutral-per-speaker", type=int, default=6)
     ap.add_argument("--final", action="store_true", help="also predict the test rows (once, after selection)")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--beat-speakers", default="", help="dry runs only: comma-separated BEAT speaker ids")
+    ap.add_argument("--beat-cache", default=None, help="dry runs only: folder for the BEAT window/feature caches")
     ap.add_argument("--set", action="append", default=[], metavar="section.key=value")
     args = ap.parse_args()
     cfg = load_config(args.config, [*args.set, f"name={args.name}"])

@@ -21,9 +21,10 @@ def test_surprise_is_appended_last():
     assert cfg.data.classes[-1] == "surprise"
 
 
-def _split(tmp_path, test=(2,), folds=((1,), (3, 25))):
+def _split(tmp_path, test=(2,), folds=((1,), (3, 25)), held_out=()):
     path = tmp_path / "split.json"
-    path.write_text(json.dumps({"test_speakers": list(test), "dev_folds": [list(f) for f in folds]}))
+    path.write_text(json.dumps({"test_speakers": list(test), "dev_folds": [list(f) for f in folds],
+                                "held_out_scripts": list(held_out)}))
     return path
 
 
@@ -65,16 +66,19 @@ def _fake_beat(tmp_path):
 
 def test_take_selection_and_cache(tmp_path):
     beat = _fake_beat(tmp_path / "beat")
-    split_path = _split(tmp_path, test=(2,), folds=((1,), (3,)))
-    takes = select_takes(beat, BeatSplit.load(split_path), neutral_per_speaker=2, seed=0)
+    split_path = _split(tmp_path, test=(2,), folds=((1,), (3,)), held_out=(3, 65))
+    takes = select_takes(beat, BeatSplit.load(split_path), neutral_per_speaker=1, seed=0)
     assert set(takes["emotion"]) == {"neutral", "happy", "surprise", "angry"}      # contempt and type 1 dropped
+    # one trainable neutral take (of scripts 1, 2) + the held-out neutral script 3, always kept
     assert (takes["emotion"] == "neutral").sum() == 2
-    corpus = load_beat(beat, split_path, DataConfig(cache_dir=str(tmp_path / "cache")), 2, 0, n_jobs=1)
+    assert set(takes.loc[takes["held_out"], "take"]) == {"1_a_0_3_3", "1_a_0_65_65"}
+    corpus = load_beat(beat, split_path, DataConfig(cache_dir=str(tmp_path / "cache")), 1, 0, n_jobs=1)
     m = corpus.manifest
     assert len(m) == 2 * len(takes) and set(m["fold"]) == {-1, 0, 1}
+    assert set(m.loc[m["held_out_script"], "take"]) == {"1_a_0_3_3", "1_a_0_65_65"}
     assert m.loc[m["speaker"] == "beat_02", "fold"].eq(-1).all()
     assert corpus.waveform(0).dtype == np.float32
-    again = load_beat(beat, split_path, DataConfig(cache_dir=str(tmp_path / "cache")), 2, 0, n_jobs=1)
+    again = load_beat(beat, split_path, DataConfig(cache_dir=str(tmp_path / "cache")), 1, 0, n_jobs=1)
     assert again.key == corpus.key
 
 
@@ -91,14 +95,15 @@ def test_stacked_features_keep_the_requested_order():
 
 def test_training_rows_subsample_beat_but_never_test_or_val():
     rows = []
-    for take, fold in (("t1", 0), ("t2", 1), ("t3", -1)):
-        rows += [{"corpus": "beat", "take": take, "fold": fold} for _ in range(10)]
-    rows += [{"corpus": "cremad", "take": f"c{i}", "fold": i % 2} for i in range(6)]
+    for take, fold, held in (("t1", 0, False), ("t2", 1, False), ("t3", -1, False), ("t4", 1, True)):
+        rows += [{"corpus": "beat", "take": take, "fold": fold, "held_out_script": held} for _ in range(10)]
+    rows += [{"corpus": "cremad", "take": f"c{i}", "fold": i % 2, "held_out_script": False} for i in range(6)]
     m = pd.DataFrame(rows)
     data = Combined(m.assign(label=0), ALL_EMOTIONS, None, [])
     train = training_rows(data, 0, Variant(beat_windows_per_take=3))
     assert set(m.loc[train, "fold"]) == {1}
-    assert (m.loc[train, "corpus"] == "beat").sum() == 3
+    assert (m.loc[train, "corpus"] == "beat").sum() == 3                            # t2 only: t4 is a held-out script
+    assert not m.loc[train, "held_out_script"].any()
     assert len(training_rows(data, 0, Variant(beat_windows_per_take=0))) == 3
 
 
