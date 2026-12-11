@@ -277,7 +277,7 @@ def main() -> int:
     ap.add_argument("--name", required=True)
     ap.add_argument("--base-run", default="runs/wavlm")
     ap.add_argument("--beat-dir", default=r"C:\Users\User0\Desktop\Claude\datasets\beat")
-    ap.add_argument("--split", default=r"C:\Users\User0\Desktop\Claude\fervox\training\beat\split.json")
+    ap.add_argument("--split", default=r"C:\Users\User0\Desktop\Claude\lamha\training\beat\split.json")
     ap.add_argument("--beat-windows-per-take", type=int, default=12)
     ap.add_argument("--neutral-per-speaker", type=int, default=6)
     ap.add_argument("--final", action="store_true", help="also predict the test rows (once, after selection)")
